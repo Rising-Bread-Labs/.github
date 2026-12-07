@@ -1,0 +1,5 @@
+{
+  "name": "Project PR status",
+  "description": "Move pull requests and their linked issues on an organization Project. Install Project PR review signal alongside this workflow.",
+  "iconName": "octicon project"
+}

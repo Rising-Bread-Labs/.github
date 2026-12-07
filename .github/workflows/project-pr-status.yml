@@ -1,0 +1,242 @@
+name: Reusable project PR status
+
+on:
+  workflow_call:
+    inputs:
+      project_number:
+        description: Optional override if the target Project is ambiguous
+        required: false
+        default: 0
+        type: number
+      status_selected_for_development:
+        description: Projects v2 status option for linked closing issues
+        required: false
+        default: Selected for development
+        type: string
+      status_in_progress:
+        description: Projects v2 status option for active PR work
+        required: false
+        default: In progress
+        type: string
+      status_in_review:
+        description: Projects v2 status option for review
+        required: false
+        default: In review
+        type: string
+    secrets:
+      projects_token:
+        description: Token with organization Projects v2 write access and repository PR/issue read access
+        required: true
+
+permissions: {}
+
+jobs:
+  update-project:
+    if: >-
+      github.event_name == 'pull_request_target' ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.name == 'Project PR review signal' &&
+       github.event.workflow_run.event == 'pull_request_review' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       startsWith(github.event.workflow_run.display_title, 'PR #'))
+    runs-on: ubuntu-latest
+    concurrency:
+      group: >-
+        project-status-${{ github.event.workflow_run.display_title || format('PR #{0}', github.event.pull_request.number) }}
+      queue: max
+    permissions: {}
+    steps:
+      - name: Reconcile pull request and linked issues
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PROJECT_NUMBER: ${{ inputs.project_number }}
+          STATUS_SELECTED_FOR_DEVELOPMENT: ${{ inputs.status_selected_for_development }}
+          STATUS_IN_PROGRESS: ${{ inputs.status_in_progress }}
+          STATUS_IN_REVIEW: ${{ inputs.status_in_review }}
+        with:
+          github-token: ${{ secrets.projects_token }}
+          script: |
+            const event = context.payload;
+            const { owner, repo } = context.repo;
+            const reviewing = context.eventName === 'workflow_run';
+            let prNumber = event.pull_request?.number;
+            if (reviewing) {
+              const run = event.workflow_run;
+              const match = /^PR #([1-9][0-9]*)$/.exec(run.display_title);
+              if (!match) throw new Error('Review signal is missing its PR number.');
+              prNumber = Number(match[1]);
+              const associated = run.pull_requests || [];
+              if (associated.length) {
+                if (!associated.some(pr => pr.number === prNumber && pr.base.repo.id === event.repository.id)) {
+                  throw new Error('Review signal does not match the associated PR.');
+                }
+              } else {
+                // GitHub sometimes omits the PR association on fork runs.
+                const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+                if (!pr.head.repo || pr.head.repo.id !== run.head_repository?.id || pr.head.ref !== run.head_branch) {
+                  throw new Error('Review signal does not match the PR head repository and branch.');
+                }
+              }
+            }
+
+            const statusNames = {
+              selected: process.env.STATUS_SELECTED_FOR_DEVELOPMENT,
+              progress: process.env.STATUS_IN_PROGRESS,
+              review: process.env.STATUS_IN_REVIEW,
+            };
+
+            // A repository link identifies the board before a newly opened PR has a card.
+            // Existing cards can identify it when no board is linked or several are linked.
+            async function openProjectNumbers(source) {
+              const fromRepo = source === 'repo';
+              const fields = 'number closed owner { ... on Organization { login } }';
+              const selection = fromRepo
+                ? `projectsV2(first: 100, after: $after) { nodes { ${fields} } pageInfo { hasNextPage endCursor } }`
+                : `pullRequest(number: $pr) { projectItems(first: 100, after: $after, includeArchived: false) {
+                    nodes { project { ${fields} } } pageInfo { hasNextPage endCursor }
+                  } }`;
+              const query = `query($owner: String!, $repo: String!, $after: String${fromRepo ? '' : ', $pr: Int!'}) {
+                repository(owner: $owner, name: $repo) { ${selection} }
+              }`;
+              const vars = { owner, repo, after: null };
+              if (!fromRepo) vars.pr = prNumber;
+              const numbers = new Set();
+              do {
+                const { repository } = await github.graphql(query, vars);
+                const page = fromRepo ? repository.projectsV2 : repository.pullRequest.projectItems;
+                for (const node of page.nodes) {
+                  const board = fromRepo ? node : node?.project;
+                  if (board && !board.closed && board.owner.login?.toLowerCase() === owner.toLowerCase()) {
+                    numbers.add(board.number);
+                  }
+                }
+                vars.after = page.pageInfo.hasNextPage ? page.pageInfo.endCursor : null;
+              } while (vars.after);
+              return [...numbers];
+            }
+
+            let projectNumber = Number(process.env.PROJECT_NUMBER);
+            if (!projectNumber) {
+              const linked = await openProjectNumbers('repo');
+              let candidates = linked;
+              if (linked.length !== 1) {
+                const existing = await openProjectNumbers('pr');
+                candidates = existing.filter(number => !linked.length || linked.includes(number));
+              }
+              if (candidates.length !== 1) {
+                throw new Error('Cannot identify one open organization Project. Link it under the repository’s Projects tab, ' +
+                  'add this PR to one eligible board, or set the optional project_number input.');
+              }
+              [projectNumber] = candidates;
+            }
+
+            const projectQuery = `query($owner: String!, $number: Int!) {
+              organization(login: $owner) {
+                projectV2(number: $number) {
+                  id
+                  field(name: "Status") {
+                    ... on ProjectV2SingleSelectField { id options { id name } }
+                  }
+                }
+              }
+            }`;
+            const projectData = await github.graphql(projectQuery, {
+              owner,
+              number: projectNumber,
+            });
+            const project = projectData.organization?.projectV2;
+            if (!project) throw new Error(`Projects v2 board #${projectNumber} was not found or is not accessible in ${owner}.`);
+
+            const statusField = project.field;
+            if (!statusField?.id) throw new Error(`Board #${projectNumber} has no single-select Status field.`);
+            const options = new Map(statusField.options.map(option => [option.name.toLowerCase(), option]));
+            const wanted = {};
+            for (const [key, name] of Object.entries(statusNames)) {
+              const option = options.get(name.toLowerCase());
+              if (!option) throw new Error(`Board #${projectNumber} has no Status option matching "${name}".`);
+              wanted[key] = option;
+            }
+
+            const addItemMutation = `mutation($project: ID!, $content: ID!) {
+              addProjectV2ItemById(input: {projectId: $project, contentId: $content}) {
+                item { id fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } } }
+              }
+            }`;
+            const setStatusMutation = `mutation($project: ID!, $item: ID!, $field: ID!, $option: String!) {
+              updateProjectV2ItemFieldValue(input: {
+                projectId: $project, itemId: $item, fieldId: $field,
+                value: {singleSelectOptionId: $option}
+              }) { projectV2Item { id } }
+            }`;
+
+            async function updateStatus(contentId, requested, { preserveAdvanced = false } = {}) {
+              const result = await github.graphql(addItemMutation, { project: project.id, content: contentId });
+              const item = result.addProjectV2ItemById.item;
+              const currentStatus = item.fieldValueByName?.name || null;
+              const advanced = new Set([statusNames.progress, statusNames.review, 'Done'].map(name => name.toLowerCase()));
+              if (preserveAdvanced && currentStatus && advanced.has(currentStatus.toLowerCase())) {
+                core.info(`Keeping existing status "${currentStatus}".`);
+                return;
+              }
+              if (currentStatus?.toLowerCase() === requested.name.toLowerCase()) return;
+              await github.graphql(setStatusMutation, {
+                project: project.id,
+                item: item.id,
+                field: statusField.id,
+                option: requested.id,
+              });
+            }
+
+            // Read only the connection this event needs. Both connections use cursor pagination.
+            const connection = reviewing
+              ? 'latestOpinionatedReviews(first: 100, after: $after, writersOnly: true)'
+              : 'closingIssuesReferences(first: 100, after: $after)';
+            const nodeFields = reviewing ? 'state' : 'id number state';
+            const pullRequestQuery = `query($owner: String!, $repo: String!, $number: Int!, $after: String) {
+              repository(owner: $owner, name: $repo) {
+                pullRequest(number: $number) {
+                  id number state isDraft reviewDecision isInMergeQueue
+                  items: ${connection} { nodes { ${nodeFields} } pageInfo { hasNextPage endCursor } }
+                }
+              }
+            }`;
+            const variables = { owner, repo, number: prNumber, after: null };
+            const nodes = [];
+            let pr;
+            do {
+              const data = await github.graphql(pullRequestQuery, variables);
+              pr = data.repository?.pullRequest;
+              if (!pr) throw new Error(`Pull request #${prNumber} was not found in ${owner}/${repo}.`);
+              if (pr.state !== 'OPEN') return;
+              nodes.push(...pr.items.nodes);
+              variables.after = pr.items.pageInfo.hasNextPage ? pr.items.pageInfo.endCursor : null;
+            } while (variables.after);
+
+            const action = event.action;
+            let target;
+            if (pr.isDraft) {
+              target = wanted.progress;
+            } else if (pr.isInMergeQueue) {
+              target = wanted.review;
+            } else if (reviewing) {
+              const opinions = nodes.map(review => review.state);
+              if (pr.reviewDecision === 'APPROVED') target = wanted.review;
+              else if (pr.reviewDecision === 'CHANGES_REQUESTED' || opinions.includes('CHANGES_REQUESTED')) target = wanted.progress;
+              else if (opinions.includes('APPROVED')) target = wanted.review;
+            } else if (action === 'opened' || action === 'reopened') {
+              target = wanted.progress;
+            } else if (action === 'ready_for_review' || action === 'review_requested') {
+              target = wanted.review;
+            }
+            // A delayed open must not undo a later review. Queue and draft transitions
+            // above use the live flags so a stale delivery cannot restore either state.
+            if (target) {
+              const initializing = action === 'opened' && !pr.isDraft && !pr.isInMergeQueue;
+              await updateStatus(pr.id, target, { preserveAdvanced: initializing });
+            }
+            if (reviewing) return;
+            for (const issue of nodes) {
+              if (issue.state === 'OPEN') {
+                await updateStatus(issue.id, wanted.selected, { preserveAdvanced: action !== 'opened' });
+              }
+            }
