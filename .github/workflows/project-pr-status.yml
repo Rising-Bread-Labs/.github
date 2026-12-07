@@ -4,16 +4,7 @@ on:
   workflow_call:
     inputs:
       project_number:
-        description: Organization Projects v2 board number
-        required: true
-        type: number
-      mode:
-        description: Use review_reconcile from a trusted workflow_run after a review signal
-        required: false
-        default: event
-        type: string
-      pull_request_number:
-        description: PR number for review_reconcile; event mode reads the event payload
+        description: Optional override if the target Project is ambiguous
         required: false
         default: 0
         type: number
@@ -41,44 +32,103 @@ permissions: {}
 
 jobs:
   update-project:
+    if: >-
+      github.event_name == 'pull_request_target' ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.name == 'Project PR review signal' &&
+       github.event.workflow_run.event == 'pull_request_review' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       startsWith(github.event.workflow_run.display_title, 'PR #'))
     runs-on: ubuntu-latest
     concurrency:
-      group: project-${{ github.repository }}-${{ inputs.project_number }}-pr-${{ inputs.pull_request_number || github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number }}
+      group: >-
+        project-status-${{ github.event.workflow_run.display_title || format('PR #{0}', github.event.pull_request.number) }}
       queue: max
-      cancel-in-progress: false
     permissions: {}
     steps:
       - name: Reconcile pull request and linked issues
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
-          MODE: ${{ inputs.mode }}
           PROJECT_NUMBER: ${{ inputs.project_number }}
-          PULL_REQUEST_NUMBER: ${{ inputs.pull_request_number }}
           STATUS_SELECTED_FOR_DEVELOPMENT: ${{ inputs.status_selected_for_development }}
           STATUS_IN_PROGRESS: ${{ inputs.status_in_progress }}
           STATUS_IN_REVIEW: ${{ inputs.status_in_review }}
         with:
           github-token: ${{ secrets.projects_token }}
           script: |
-            const mode = process.env.MODE;
             const event = context.payload;
-            const prNumber = Number(process.env.PULL_REQUEST_NUMBER) || event.pull_request?.number || event.workflow_run?.pull_requests?.[0]?.number;
-            if (mode !== 'event' && mode !== 'review_reconcile') {
-              core.setFailed(`Unsupported mode: ${mode}`);
-              return;
-            }
-            if (!prNumber) {
-              core.setFailed('No pull request number was supplied or present in the event payload.');
-              return;
+            const { owner, repo } = context.repo;
+            const reviewing = context.eventName === 'workflow_run';
+            let prNumber = event.pull_request?.number;
+            if (reviewing) {
+              const run = event.workflow_run;
+              const match = /^PR #([1-9][0-9]*)$/.exec(run.display_title);
+              if (!match) throw new Error('Review signal is missing its PR number.');
+              prNumber = Number(match[1]);
+              const associated = run.pull_requests || [];
+              if (associated.length) {
+                if (!associated.some(pr => pr.number === prNumber && pr.base.repo.id === event.repository.id)) {
+                  throw new Error('Review signal does not match the associated PR.');
+                }
+              } else {
+                // GitHub sometimes omits the PR association on fork runs.
+                const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+                if (!pr.head.repo || pr.head.repo.id !== run.head_repository?.id || pr.head.ref !== run.head_branch) {
+                  throw new Error('Review signal does not match the PR head repository and branch.');
+                }
+              }
             }
 
-            const owner = context.repo.owner;
-            const repo = context.repo.repo;
             const statusNames = {
               selected: process.env.STATUS_SELECTED_FOR_DEVELOPMENT,
               progress: process.env.STATUS_IN_PROGRESS,
               review: process.env.STATUS_IN_REVIEW,
             };
+
+            // A repository link identifies the board before a newly opened PR has a card.
+            // Existing cards can identify it when no board is linked or several are linked.
+            async function openProjectNumbers(source) {
+              const fromRepo = source === 'repo';
+              const fields = 'number closed owner { ... on Organization { login } }';
+              const selection = fromRepo
+                ? `projectsV2(first: 100, after: $after) { nodes { ${fields} } pageInfo { hasNextPage endCursor } }`
+                : `pullRequest(number: $pr) { projectItems(first: 100, after: $after, includeArchived: false) {
+                    nodes { project { ${fields} } } pageInfo { hasNextPage endCursor }
+                  } }`;
+              const query = `query($owner: String!, $repo: String!, $after: String${fromRepo ? '' : ', $pr: Int!'}) {
+                repository(owner: $owner, name: $repo) { ${selection} }
+              }`;
+              const vars = { owner, repo, after: null };
+              if (!fromRepo) vars.pr = prNumber;
+              const numbers = new Set();
+              do {
+                const { repository } = await github.graphql(query, vars);
+                const page = fromRepo ? repository.projectsV2 : repository.pullRequest.projectItems;
+                for (const node of page.nodes) {
+                  const board = fromRepo ? node : node?.project;
+                  if (board && !board.closed && board.owner.login?.toLowerCase() === owner.toLowerCase()) {
+                    numbers.add(board.number);
+                  }
+                }
+                vars.after = page.pageInfo.hasNextPage ? page.pageInfo.endCursor : null;
+              } while (vars.after);
+              return [...numbers];
+            }
+
+            let projectNumber = Number(process.env.PROJECT_NUMBER);
+            if (!projectNumber) {
+              const linked = await openProjectNumbers('repo');
+              let candidates = linked;
+              if (linked.length !== 1) {
+                const existing = await openProjectNumbers('pr');
+                candidates = existing.filter(number => !linked.length || linked.includes(number));
+              }
+              if (candidates.length !== 1) {
+                throw new Error('Cannot identify one open organization Project. Link it under the repository’s Projects tab, ' +
+                  'add this PR to one eligible board, or set the optional project_number input.');
+              }
+              [projectNumber] = candidates;
+            }
 
             const projectQuery = `query($owner: String!, $number: Int!) {
               organization(login: $owner) {
@@ -92,18 +142,18 @@ jobs:
             }`;
             const projectData = await github.graphql(projectQuery, {
               owner,
-              number: Number(process.env.PROJECT_NUMBER),
+              number: projectNumber,
             });
             const project = projectData.organization?.projectV2;
-            if (!project) throw new Error(`Projects v2 board #${process.env.PROJECT_NUMBER} was not found or is not accessible in ${owner}.`);
+            if (!project) throw new Error(`Projects v2 board #${projectNumber} was not found or is not accessible in ${owner}.`);
 
             const statusField = project.field;
-            if (!statusField?.id) throw new Error(`Board #${process.env.PROJECT_NUMBER} has no single-select Status field.`);
+            if (!statusField?.id) throw new Error(`Board #${projectNumber} has no single-select Status field.`);
             const options = new Map(statusField.options.map(option => [option.name.toLowerCase(), option]));
             const wanted = {};
             for (const [key, name] of Object.entries(statusNames)) {
               const option = options.get(name.toLowerCase());
-              if (!option) throw new Error(`Board #${process.env.PROJECT_NUMBER} has no Status option matching "${name}".`);
+              if (!option) throw new Error(`Board #${projectNumber} has no Status option matching "${name}".`);
               wanted[key] = option;
             }
 
@@ -136,9 +186,6 @@ jobs:
                 option: requested.id,
               });
             }
-
-            const reviewing = mode === 'review_reconcile';
-            if (!reviewing && context.eventName !== 'pull_request_target') return;
 
             // Read only the connection this event needs. Both connections use cursor pagination.
             const connection = reviewing

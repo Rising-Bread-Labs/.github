@@ -13,10 +13,12 @@ When the PR opens, the workflow moves each open linked issue to **Selected for d
 
 ## Enable it in a repository
 
-1. Open **Settings → Secrets and variables → Actions** in the repository. Set the variable `PROJECT_NUMBER` to the number at the end of the organization Project's URL. For LeanLib, use `3`.
-2. Provide an Actions secret named `PROJECTS_TOKEN`. For example, use an organization-approved fine-grained token with organization **Projects: Read and write** and repository **Pull requests: Read** and **Issues: Read** for the participating repositories. An organization secret can be shared with selected repositories.
-3. Open **Actions → New workflow** and add both organization templates to the repository's default branch. **Project PR status** updates the board. **Project PR review signal** lets the updater respond to reviews, including reviews on fork PRs. Keep the signal workflow's name so the updater can recognize it.
+1. Choose the board in the repository’s **Projects → Link a project** picker. If the repository already links to one open organization Project, this step is complete. LeanLib already links to **lean-lib project management**.
+2. Give the repository access to the organization Actions secret `PROJECTS_TOKEN`. Set it up once and share it with participating repositories. It needs organization **Projects: Read and write**, plus **Pull requests: Read** and **Issues: Read** on the relevant repositories. GitHub’s default Actions token is scoped to a repository.
+3. From **Actions → New workflow**, add **Project PR status** and **Project PR review signal** to the default branch. Both work as supplied with the status names above. The signal lets fork PRs report reviews without receiving the board credential. The central updater reads GitHub metadata and applies the moves.
 
-The board needs a single-select field named `Status` with the three options above. For different option names, set `status_selected_for_development`, `status_in_progress`, and `status_in_review` as needed in both reusable workflow calls in the status template.
+If several boards are linked, the workflow uses the one that already contains the PR. If none are linked, a single existing PR card on an open organization board also identifies the destination. When the choice is still ambiguous, the workflow reports it before writing. To select one board for every PR in that repository, set the optional `with.project_number` on the updater call.
 
-The templates call the central workflow at `@main` to receive updates. To adopt updates on your own schedule, replace both references with the same reviewed commit SHA. The review signal runs without credentials. The updater uses GitHub metadata and does not run code from the PR.
+For boards with different column names, the same call accepts `status_selected_for_development`, `status_in_progress`, and `status_in_review`. All three refer to options in the board’s `Status` field.
+
+[GitHub’s guide to linking a Project to a repository](https://docs.github.com/en/issues/planning-and-tracking-with-projects/managing-your-project/adding-your-project-to-a-repository) · [GitHub’s guide to Projects and Actions credentials](https://docs.github.com/en/issues/planning-and-tracking-with-projects/automating-your-project/automating-projects-using-actions)
