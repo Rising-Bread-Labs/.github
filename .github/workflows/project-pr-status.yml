@@ -1,0 +1,195 @@
+name: Reusable project PR status
+
+on:
+  workflow_call:
+    inputs:
+      project_number:
+        description: Organization Projects v2 board number
+        required: true
+        type: number
+      mode:
+        description: Use review_reconcile from a trusted workflow_run after a review signal
+        required: false
+        default: event
+        type: string
+      pull_request_number:
+        description: PR number for review_reconcile; event mode reads the event payload
+        required: false
+        default: 0
+        type: number
+      status_selected_for_development:
+        description: Projects v2 status option for linked closing issues
+        required: false
+        default: Selected for development
+        type: string
+      status_in_progress:
+        description: Projects v2 status option for active PR work
+        required: false
+        default: In progress
+        type: string
+      status_in_review:
+        description: Projects v2 status option for review
+        required: false
+        default: In review
+        type: string
+    secrets:
+      projects_token:
+        description: Token with organization Projects v2 write access and repository PR/issue read access
+        required: true
+
+permissions: {}
+
+jobs:
+  update-project:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: project-${{ github.repository }}-${{ inputs.project_number }}-pr-${{ inputs.pull_request_number || github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number }}
+      queue: max
+      cancel-in-progress: false
+    permissions: {}
+    steps:
+      - name: Reconcile pull request and linked issues
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          MODE: ${{ inputs.mode }}
+          PROJECT_NUMBER: ${{ inputs.project_number }}
+          PULL_REQUEST_NUMBER: ${{ inputs.pull_request_number }}
+          STATUS_SELECTED_FOR_DEVELOPMENT: ${{ inputs.status_selected_for_development }}
+          STATUS_IN_PROGRESS: ${{ inputs.status_in_progress }}
+          STATUS_IN_REVIEW: ${{ inputs.status_in_review }}
+        with:
+          github-token: ${{ secrets.projects_token }}
+          script: |
+            const mode = process.env.MODE;
+            const event = context.payload;
+            const prNumber = Number(process.env.PULL_REQUEST_NUMBER) || event.pull_request?.number || event.workflow_run?.pull_requests?.[0]?.number;
+            if (mode !== 'event' && mode !== 'review_reconcile') {
+              core.setFailed(`Unsupported mode: ${mode}`);
+              return;
+            }
+            if (!prNumber) {
+              core.setFailed('No pull request number was supplied or present in the event payload.');
+              return;
+            }
+
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const statusNames = {
+              selected: process.env.STATUS_SELECTED_FOR_DEVELOPMENT,
+              progress: process.env.STATUS_IN_PROGRESS,
+              review: process.env.STATUS_IN_REVIEW,
+            };
+
+            const projectQuery = `query($owner: String!, $number: Int!) {
+              organization(login: $owner) {
+                projectV2(number: $number) {
+                  id
+                  field(name: "Status") {
+                    ... on ProjectV2SingleSelectField { id options { id name } }
+                  }
+                }
+              }
+            }`;
+            const projectData = await github.graphql(projectQuery, {
+              owner,
+              number: Number(process.env.PROJECT_NUMBER),
+            });
+            const project = projectData.organization?.projectV2;
+            if (!project) throw new Error(`Projects v2 board #${process.env.PROJECT_NUMBER} was not found or is not accessible in ${owner}.`);
+
+            const statusField = project.field;
+            if (!statusField?.id) throw new Error(`Board #${process.env.PROJECT_NUMBER} has no single-select Status field.`);
+            const options = new Map(statusField.options.map(option => [option.name.toLowerCase(), option]));
+            const wanted = {};
+            for (const [key, name] of Object.entries(statusNames)) {
+              const option = options.get(name.toLowerCase());
+              if (!option) throw new Error(`Board #${process.env.PROJECT_NUMBER} has no Status option matching "${name}".`);
+              wanted[key] = option;
+            }
+
+            const addItemMutation = `mutation($project: ID!, $content: ID!) {
+              addProjectV2ItemById(input: {projectId: $project, contentId: $content}) {
+                item { id fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } } }
+              }
+            }`;
+            const setStatusMutation = `mutation($project: ID!, $item: ID!, $field: ID!, $option: String!) {
+              updateProjectV2ItemFieldValue(input: {
+                projectId: $project, itemId: $item, fieldId: $field,
+                value: {singleSelectOptionId: $option}
+              }) { projectV2Item { id } }
+            }`;
+
+            async function updateStatus(contentId, requested, { preserveAdvanced = false } = {}) {
+              const result = await github.graphql(addItemMutation, { project: project.id, content: contentId });
+              const item = result.addProjectV2ItemById.item;
+              const currentStatus = item.fieldValueByName?.name || null;
+              const advanced = new Set([statusNames.progress, statusNames.review, 'Done'].map(name => name.toLowerCase()));
+              if (preserveAdvanced && currentStatus && advanced.has(currentStatus.toLowerCase())) {
+                core.info(`Keeping existing status "${currentStatus}".`);
+                return;
+              }
+              if (currentStatus?.toLowerCase() === requested.name.toLowerCase()) return;
+              await github.graphql(setStatusMutation, {
+                project: project.id,
+                item: item.id,
+                field: statusField.id,
+                option: requested.id,
+              });
+            }
+
+            const reviewing = mode === 'review_reconcile';
+            if (!reviewing && context.eventName !== 'pull_request_target') return;
+
+            // Read only the connection this event needs. Both connections use cursor pagination.
+            const connection = reviewing
+              ? 'latestOpinionatedReviews(first: 100, after: $after, writersOnly: true)'
+              : 'closingIssuesReferences(first: 100, after: $after)';
+            const nodeFields = reviewing ? 'state' : 'id number state';
+            const pullRequestQuery = `query($owner: String!, $repo: String!, $number: Int!, $after: String) {
+              repository(owner: $owner, name: $repo) {
+                pullRequest(number: $number) {
+                  id number state isDraft reviewDecision isInMergeQueue
+                  items: ${connection} { nodes { ${nodeFields} } pageInfo { hasNextPage endCursor } }
+                }
+              }
+            }`;
+            const variables = { owner, repo, number: prNumber, after: null };
+            const nodes = [];
+            let pr;
+            do {
+              const data = await github.graphql(pullRequestQuery, variables);
+              pr = data.repository?.pullRequest;
+              if (!pr) throw new Error(`Pull request #${prNumber} was not found in ${owner}/${repo}.`);
+              if (pr.state !== 'OPEN') return;
+              nodes.push(...pr.items.nodes);
+              variables.after = pr.items.pageInfo.hasNextPage ? pr.items.pageInfo.endCursor : null;
+            } while (variables.after);
+
+            const action = event.action;
+            let target;
+            if (pr.isDraft) {
+              target = wanted.progress;
+            } else if (pr.isInMergeQueue) {
+              target = wanted.review;
+            } else if (reviewing) {
+              const opinions = nodes.map(review => review.state);
+              if (pr.reviewDecision === 'APPROVED') target = wanted.review;
+              else if (pr.reviewDecision === 'CHANGES_REQUESTED' || opinions.includes('CHANGES_REQUESTED')) target = wanted.progress;
+              else if (opinions.includes('APPROVED')) target = wanted.review;
+            } else if (action === 'opened' || action === 'reopened') {
+              target = wanted.progress;
+            } else if (action === 'ready_for_review' || action === 'review_requested') {
+              target = wanted.review;
+            }
+            // A delayed open must not undo a later review. Queue and draft transitions
+            // above use the live flags so a stale delivery cannot restore either state.
+            if (target) {
+              const initializing = action === 'opened' && !pr.isDraft && !pr.isInMergeQueue;
+              await updateStatus(pr.id, target, { preserveAdvanced: initializing });
+            }
+            if (reviewing) return;
+            for (const issue of nodes) {
+              if (issue.state === 'OPEN') {
+                await updateStatus(issue.id, wanted.selected, { preserveAdvanced: action !== 'opened' });
+              }
+            }

@@ -1,0 +1,14 @@
+name: Project PR review signal
+run-name: Project review on PR ${{ github.event.pull_request.number }} (${{ github.event.review.state }})
+on:
+  pull_request_review:
+    types: [submitted]
+
+permissions: {}
+
+jobs:
+  signal:
+    if: github.event.review.state == 'approved' || github.event.review.state == 'changes_requested'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Review submitted."

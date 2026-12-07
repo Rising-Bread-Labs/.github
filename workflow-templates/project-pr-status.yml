@@ -1,0 +1,75 @@
+name: Project PR status
+on:
+  pull_request_target:
+    types: [opened, reopened, edited, ready_for_review, converted_to_draft, review_requested, enqueued]
+  workflow_run:
+    workflows: [Project PR review signal]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  lifecycle:
+    if: github.event_name == 'pull_request_target'
+    uses: Rising-Bread-Labs/.github/.github/workflows/project-pr-status.yml@main
+    with:
+      project_number: ${{ fromJSON(vars.PROJECT_NUMBER) }}
+    secrets:
+      projects_token: ${{ secrets.PROJECTS_TOKEN }}
+
+  # Reviews from forks cannot access the Project credential. Resolve their PR on
+  # the default branch using GitHub metadata. Never load code or artifacts from the PR.
+  identify-reviewed-pr:
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.event == 'pull_request_review' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      (endsWith(github.event.workflow_run.display_title, '(approved)') ||
+       endsWith(github.event.workflow_run.display_title, '(changes_requested)'))
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      number: ${{ steps.resolve.outputs.number }}
+    steps:
+      - id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # GitHub can omit pull_requests on workflow runs from forks. In that
+          # case use the signal's numeric hint and verify its head against GitHub.
+          number=$(jq -r '
+            [.workflow_run.pull_requests[]? | select(.base.repo.id == $repo)] |
+            if length == 1 then .[0].number else empty end
+          ' --argjson repo "$GITHUB_REPOSITORY_ID" "$GITHUB_EVENT_PATH")
+          if [[ -z "$number" ]]; then
+            title=$(jq -r '.workflow_run.display_title' "$GITHUB_EVENT_PATH")
+            pattern='^Project review on PR ([1-9][0-9]*) [(]'
+            if [[ ! "$title" =~ $pattern ]]; then
+              echo "::error::Cannot identify the reviewed PR from the signal run."
+              exit 1
+            fi
+            number="${BASH_REMATCH[1]}"
+            pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$number")
+            if ! jq -e --argjson pr "$pr" '
+              .workflow_run as $run |
+              $pr.head.repo.id != null and $pr.head.repo.id == $run.head_repository.id and
+              $pr.head.ref == $run.head_branch
+            ' "$GITHUB_EVENT_PATH" > /dev/null; then
+              echo "::error::Review signal head does not match PR $number."
+              exit 1
+            fi
+          fi
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+
+  reviewed:
+    needs: identify-reviewed-pr
+    uses: Rising-Bread-Labs/.github/.github/workflows/project-pr-status.yml@main
+    with:
+      project_number: ${{ fromJSON(vars.PROJECT_NUMBER) }}
+      mode: review_reconcile
+      pull_request_number: ${{ fromJSON(needs.identify-reviewed-pr.outputs.number) }}
+    secrets:
+      projects_token: ${{ secrets.PROJECTS_TOKEN }}

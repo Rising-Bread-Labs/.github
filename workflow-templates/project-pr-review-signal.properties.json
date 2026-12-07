@@ -1,0 +1,5 @@
+{
+  "name": "Project PR review signal",
+  "description": "Pair with Project PR status to process submitted reviews, including reviews on pull requests from forks.",
+  "iconName": "octicon code-review"
+}
